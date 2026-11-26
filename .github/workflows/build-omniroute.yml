@@ -1,0 +1,235 @@
+name: Build OmniRoute v3.8.54 (Argon Fix)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build runner-base (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout OmniRoute v3.8.54
+        uses: actions/checkout@v4
+        with:
+          repository: cheaper-inference/OmniRoute
+          ref: v3.8.54
+          fetch-depth: 1
+
+      - name: Apply PR #21144 Argon exclusion fix + GHCR source label
+        run: |
+          python3 - << 'PYEOF'
+          import pathlib, os
+
+          # 1. Create src/lib/usage/providerLimits/argonExclusions.ts
+          argon_path = pathlib.Path("src/lib/usage/providerLimits/argonExclusions.ts")
+          argon_path.write_text('''/**
+           * Auto-managed model exclusion for Antigravity accounts without a Gemini 4 Argon quota. It covers
+           * Argon only: the other Gemini 4 models draw on the shared Gemini pool (#21132).
+           */
+          export const ARGON_EXCLUSION = "*argon*";
+
+          /** Earlier releases also wrote this one, immediately before ARGON_EXCLUSION. */
+          const LEGACY_GEMINI_4_EXCLUSION = "gemini-4*";
+
+          /**
+           * Drop the legacy gemini-4* from a stored exclusion list, recognised by its position: it sits
+           * immediately before ARGON_EXCLUSION. A gemini-4* anywhere else is the operator's and stays.
+           */
+          export function dropLegacyGemini4Exclusion(patterns: string[]): string[] {
+            return patterns.filter(
+              (pattern, index) =>
+                pattern !== LEGACY_GEMINI_4_EXCLUSION || patterns[index + 1] !== ARGON_EXCLUSION
+            );
+          }
+          '''.lstrip("\n").replace("          ", ""), encoding="utf-8")
+
+          # 2. Patch src/lib/usage/providerLimits.ts
+          pl_path = pathlib.Path("src/lib/usage/providerLimits.ts")
+          src = pl_path.read_text(encoding="utf-8")
+          nl = "\r\n" if "\r\n" in src else "\n"
+
+          old_import = 'import { syncInChunksWithSpacing } from "./providerLimits/chunkedSpacingSync";'
+          new_import = old_import + nl + 'import { ARGON_EXCLUSION, dropLegacyGemini4Exclusion } from "./providerLimits/argonExclusions";'
+          assert old_import in src, "old_import not found"
+          src = src.replace(old_import, new_import, 1)
+
+          old_block = '''const AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS = ["gemini-4*", "*argon*"] as const;
+
+          /** Ineligible: flag the account and append the auto-managed Argon exclusions (keeps operator ones). */
+          function markArgonIneligible(
+            psd: Record<string, unknown>,
+            nextPsd: Record<string, unknown>
+          ): boolean {
+            let changed = false;
+            if (psd.hasArgon !== false) {
+              nextPsd.hasArgon = false;
+              changed = true;
+            }
+
+            const existing = Array.isArray(psd.excludedModels)
+              ? psd.excludedModels.filter((m): m is string => typeof m === "string")
+              : [];
+            const missing = AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS.filter(
+              (pattern) => !existing.includes(pattern)
+            );
+            if (missing.length > 0) {
+              nextPsd.excludedModels = [...existing, ...missing];
+              changed = true;
+            }
+            return changed;
+          }
+
+          /** Eligible: flag the account and strip only the auto-managed Argon exclusions. */
+          function markArgonEligible(
+            psd: Record<string, unknown>,
+            nextPsd: Record<string, unknown>
+          ): boolean {
+            let changed = false;
+            if (psd.hasArgon !== true) {
+              nextPsd.hasArgon = true;
+              changed = true;
+            }
+
+            if (!Array.isArray(psd.excludedModels)) return changed;
+            const autoSet = new Set<string>(AUTO_MANAGED_ARGON_EXCLUSION_PATTERNS);
+            const filtered = psd.excludedModels.filter((m) => typeof m !== "string" || !autoSet.has(m));
+            if (filtered.length !== psd.excludedModels.length) {
+              nextPsd.excludedModels = filtered;
+              changed = true;
+            }
+            return changed;
+          }'''.replace("\n          ", "\n")
+
+          new_block = '''/** Ineligible: flag the account and add the auto-managed Argon exclusion (keeps operator ones). */
+          function markArgonIneligible(
+            psd: Record<string, unknown>,
+            nextPsd: Record<string, unknown>
+          ): boolean {
+            let changed = false;
+            if (psd.hasArgon !== false) {
+              nextPsd.hasArgon = false;
+              changed = true;
+            }
+
+            const stored = Array.isArray(psd.excludedModels)
+              ? psd.excludedModels.filter((m): m is string => typeof m === "string")
+              : [];
+            const kept = dropLegacyGemini4Exclusion(stored);
+            const missing = !kept.includes(ARGON_EXCLUSION);
+            if (missing || kept.length !== stored.length) {
+              // Prepended: right after an operator's gemini-4* it would read as the legacy pair.
+              nextPsd.excludedModels = missing ? [ARGON_EXCLUSION, ...kept] : kept;
+              changed = true;
+            }
+            return changed;
+          }
+
+          /** Eligible: flag the account and strip only the auto-managed Argon exclusion. */
+          function markArgonEligible(
+            psd: Record<string, unknown>,
+            nextPsd: Record<string, unknown>
+          ): boolean {
+            let changed = false;
+            if (psd.hasArgon !== true) {
+              nextPsd.hasArgon = true;
+              changed = true;
+            }
+
+            if (!Array.isArray(psd.excludedModels)) return changed;
+            const filtered = dropLegacyGemini4Exclusion(psd.excludedModels).filter(
+              (m) => m !== ARGON_EXCLUSION
+            );
+            if (filtered.length !== psd.excludedModels.length) {
+              nextPsd.excludedModels = filtered;
+              changed = true;
+            }
+            return changed;
+          }'''.replace("\n          ", "\n")
+
+          old_target = old_block.replace("\n", nl)
+          new_target = new_block.replace("\n", nl)
+          assert old_target in src, "old_block not found"
+          src = src.replace(old_target, new_target, 1)
+          pl_path.write_text(src, encoding="utf-8")
+
+          # 3. Point Dockerfile org.opencontainers.image.source to this repo for GHCR
+          df_path = pathlib.Path("Dockerfile")
+          df = df_path.read_text(encoding="utf-8")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          df = df.replace(
+            'org.opencontainers.image.source="https://github.com/cheaper-inference/OmniRoute"',
+            f'org.opencontainers.image.source="https://github.com/{repo}"'
+          )
+          df_path.write_text(df, encoding="utf-8")
+          print("Patch applied successfully.")
+          PYEOF
+          git status --short
+          git diff src/lib/usage/providerLimits.ts Dockerfile
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (${{ matrix.arch }})
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runner-base
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ghcr.io/valentin1234a/omniroute-custom:3.8.54-argonfix-${{ matrix.arch }}
+          build-args: |
+            OMNIROUTE_USE_TURBOPACK=0
+            OMNIROUTE_BUILD_MEMORY_MB=12288
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+  merge:
+    name: Merge multi-arch manifest
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch tag
+        run: |
+          docker buildx imagetools create \
+            -t ghcr.io/valentin1234a/omniroute-custom:3.8.54-argonfix \
+            ghcr.io/valentin1234a/omniroute-custom:3.8.54-argonfix-amd64 \
+            ghcr.io/valentin1234a/omniroute-custom:3.8.54-argonfix-arm64
